@@ -130,7 +130,7 @@ def main():
 
     reject("MODE must be sequential or streams", p12="batched")
     reject("Unsupported setting", p13=0)
-    reject("Unsupported setting", p13=257)
+    reject("Unsupported setting", p13=501)
     reject("Unsupported setting", p8=3)
     reject("Unsupported setting", p11=48)
     reject("VERIFY=1 needs the source GSP index", p14="-")
