@@ -437,8 +437,6 @@ struct GpuEvent {
     ~GpuEvent() { cudaEventDestroy(event); }
 };
 
-// Unit tests that reuse the kernels define RBP_NO_MAIN before including the file.
-#ifndef RBP_NO_MAIN
 constexpr uint32_t HALF_RANGE_WIDTH=128;
 constexpr uint32_t HALF_FILTER_WARPS=BOUND_THREADS/32;
 static_assert(BOUND_THREADS%32==0,"Half filtering requires whole warps");
@@ -476,6 +474,24 @@ __global__ void compact_kept_two_halves(RbpView v,QueryArgs query,const HalfMax*
     if (lane==0) work[state->seeds+atomicAdd(&state->kept,1u)]=range;
 }
 
+static vector<HalfMax> make_half_max(const RangeIndex& index) {
+    vector<HalfMax> half_max_host(index.blocks());
+    for (size_t b=0;b<index.blocks();++b) {
+        const uint32_t range=index.lookup_range[b];
+        const uint32_t docs_in_range=index.range_start[range+1]-index.range_start[range];
+        uint32_t previous=0;
+        for (uint32_t j=0;j<index.block_count[b];++j) {
+            const uint32_t pos=rbp_extract(index.encoded.data(),
+                index.block_bit_start[b]+uint64_t(j)*index.block_width[b],index.block_width[b]);
+            require(pos<docs_in_range && (!j || previous<pos),"Invalid or repeated packed position");
+            previous=pos;
+            uint8_t& highest=pos<HALF_RANGE_WIDTH ? half_max_host[b].lower : half_max_host[b].upper;
+            highest=max(highest,index.impacts[size_t(index.block_value_start[b])+j]);
+        }
+    }
+    return half_max_host;
+}
+
 // Verify from the forward GSP, independently of the packed half-maxima table.
 static uint64_t source_half_bound(const Index& source,const vector<uint32_t>& weights,
                                   uint32_t first,uint32_t last,vector<uint8_t>& maxima) {
@@ -497,6 +513,8 @@ static uint64_t source_half_bound(const Index& source,const vector<uint32_t>& we
     return max(lower,upper);
 }
 
+// Batch drivers reuse the kernels and bound helpers without the CLI entry point.
+#ifndef RBP_NO_MAIN
 int main(int argc,char** argv) {
     try {
         require(argc==15||argc==16,"Usage: cuda_range_prune_tm RBP QUERIES CSV TOP_TSV LIMIT K GPU VERIFY ROUNDS WARMUPS SCORE_THREADS MERGE_THREADS GSP|- SEEDS [two-halves]");
@@ -559,20 +577,7 @@ int main(int argc,char** argv) {
         vector<uint8_t> block_max_host(index.blocks(),0);
         for (size_t b=0;b<index.blocks();++b)
             for (uint32_t j=0;j<index.block_count[b];++j) block_max_host[b]=max(block_max_host[b],index.impacts[size_t(index.block_value_start[b])+j]);
-        vector<HalfMax> half_max_host(two_halves ? index.blocks() : 0);
-        if (two_halves) for (size_t b=0;b<index.blocks();++b) {
-            const uint32_t range=index.lookup_range[b];
-            const uint32_t docs_in_range=index.range_start[range+1]-index.range_start[range];
-            uint32_t previous=0;
-            for (uint32_t j=0;j<index.block_count[b];++j) {
-                const uint32_t pos=rbp_extract(index.encoded.data(),
-                    index.block_bit_start[b]+uint64_t(j)*index.block_width[b],index.block_width[b]);
-                require(pos<docs_in_range && (!j || previous<pos),"Invalid or repeated packed position");
-                previous=pos;
-                uint8_t& highest=pos<HALF_RANGE_WIDTH ? half_max_host[b].lower : half_max_host[b].upper;
-                highest=max(highest,index.impacts[size_t(index.block_value_start[b])+j]);
-            }
-        }
+        const auto half_max_host=two_halves ? make_half_max(index) : vector<HalfMax>{};
         cuda_checked(cudaSetDevice(gpu));cudaDeviceProp properties{};cuda_checked(cudaGetDeviceProperties(&properties,gpu));
         const size_t shared_bytes=size_t(warps)*list_cap*8+size_t(W)*4;
         require(cudaFuncSetAttribute(score_ranges,cudaFuncAttributeMaxDynamicSharedMemorySize,int(shared_bytes))==cudaSuccess,

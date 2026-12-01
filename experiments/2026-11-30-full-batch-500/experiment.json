@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "experiment_id": "2026-11-30-full-batch-500",
+  "title": "Strategy A versus Strategy B at batch 500",
+  "owner": null,
+  "branch": "exp/vaibhav/2026-11-30-full-batch-500",
+  "status": "prepared-pending-cims",
+  "parent_experiment": [
+    "2026-11-23-v3-streams-gpusparse",
+    "2026-11-19-prune-batch",
+    "2026-11-21-w256-two-half-filter"
+  ],
+  "parent_source_commit": "daeed9a614cad1bde54cddef21c12ecca1970ea8",
+  "question": "Which submitted strategy has higher throughput with all 500 calibration queries queued at k=10?",
+  "hypothesis": "W256 pruning may retain its top-10 latency advantage under concurrent execution.",
+  "motivation": "Existing work has smaller batches or a different retrieval depth for the two submitted strategies.",
+  "code_paths": [
+    "src/cuda_range_v3_batch.cu",
+    "src/cuda_range_prune_tm.cu",
+    "src/cuda_range_prune_tmb.cu",
+    "tests/check_two_half_filter.py",
+    "code/build.py",
+    "code/prepare.py",
+    "code/run.py",
+    "analysis/analyze.py"
+  ],
+  "configuration_files": [
+    "configs/protocol.json"
+  ],
+  "declared_changes": {
+    "batch_size": "Increase the CUDA stream batch ceiling from 256 to 500.",
+    "two_halves": "Enable existing W256 two-half bounds in the pruned batch driver.",
+    "timing": "Measure both submitted algorithms with a common complete batch boundary."
+  },
+  "scoring_contract": "GSP-CAP32-U32GUARDED-NUMERIC-TIES-v1",
+  "input_manifest": "configs/protocol.json",
+  "query_split": "Original ordered 500 calibration queries",
+  "timing_boundary": "Resident batch through last complete ordered top-k in pinned host memory",
+  "correctness_rule": "CPU oracle for every result, poisoned slots and independently checked Strategy B schedule",
+  "measurement_and_analysis_plan": "AB/BA/AB/BA, 3 warmups and 20 measured batches per process. Report aggregate QPS, completion tails, batch wall time and sampled GPU-use peaks.",
+  "success_rule": "Exact and resource-eligible complete process pairs with paired analysis.",
+  "failure_rule": "Preserve failed or contaminated attempts and stop for diagnosis.",
+  "next_if_negative": "Report the scoped result without retrying valid timings.",
+  "recording_ids": [],
+  "runs": []
+}

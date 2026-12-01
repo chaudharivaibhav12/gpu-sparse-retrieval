@@ -45,8 +45,8 @@ struct PruneSlot {
     PruneSlot(const PruneSlot&)=delete;
     PruneSlot& operator=(const PruneSlot&)=delete;
     ~PruneSlot() { if (stream) cudaStreamDestroy(stream); }
-    uint64_t device_bytes() const {
-        return (bound.count+mark.count+work.count)*4+sizeof(PruneState)+(candidates.count+scratch.count+merged.count)*sizeof(GpuCandidate)+heads.count*2;
+    static uint64_t device_bytes(uint32_t ranges,uint32_t warps,uint32_t k) {
+        return uint64_t(k)*(uint64_t(ranges)+warps+1)*sizeof(GpuCandidate)+uint64_t(ranges)*14+sizeof(PruneState);
     }
     // Fill the buffers a query must overwrite, so a result cannot depend on an earlier query.
     // The seed marks are epoch-tagged and are not touched.
@@ -62,15 +62,17 @@ struct PruneSlot {
 
 int main(int argc,char** argv) {
     try {
-        require(argc==17,"Usage: cuda_range_prune_tmb RBP QUERIES CSV TOP_TSV LIMIT K GPU VERIFY ROUNDS WARMUPS SCORE_THREADS MERGE_THREADS GSP|- SEEDS sequential|streams BATCH");
+        require(argc==17||argc==18,"Usage: cuda_range_prune_tmb RBP QUERIES CSV TOP_TSV LIMIT K GPU VERIFY ROUNDS WARMUPS SCORE_THREADS MERGE_THREADS GSP|- SEEDS sequential|streams BATCH [two-halves]");
         const auto parse=[](const char* p) { const string s(p);size_t used=0;auto n=stoull(s,&used);require(!s.empty()&&s[0]!='-'&&used==s.size()&&n<=UINT32_MAX,"Invalid unsigned argument");return uint32_t(n); };
         const uint32_t limit=parse(argv[5]),k=parse(argv[6]),gpu=parse(argv[7]),verify=parse(argv[8]),rounds=parse(argv[9]),warmups=parse(argv[10]),threads=parse(argv[11]),merge_threads=parse(argv[12]);
         const string gsp_path=argv[13],mode=argv[15];
         const uint32_t seed_ranges=parse(argv[14]),batch=parse(argv[16]);
         require(mode=="sequential"||mode=="streams","MODE must be sequential or streams");
         const bool streams=mode=="streams";
+        const bool two_halves=argc==18;
+        require(!two_halves||string(argv[17])=="two-halves","Unknown range filter");
         const auto valid_threads=[](uint32_t t) { return t>=32&&t<=32*RBP_MAX_WARPS&&t%32==0; };
-        require(k<=RBP_MAX_K&&verify<=1&&rounds>0&&valid_threads(threads)&&valid_threads(merge_threads)&&batch>=1&&batch<=256,"Unsupported setting");
+        require(k<=RBP_MAX_K&&verify<=1&&rounds>0&&valid_threads(threads)&&valid_threads(merge_threads)&&batch>=1&&batch<=500,"Unsupported setting");
         require(!verify || gsp_path!="-","VERIFY=1 needs the source GSP index");
         require(merge_threads==threads,"MERGE_THREADS must equal SCORE_THREADS: the merge runs in the scoring kernel");
         const auto index=rbp_load(argv[1]);auto queries=read_queries(argv[2]);
@@ -84,6 +86,8 @@ int main(int argc,char** argv) {
         require(slots_per_thread<=RBP_MAX_SLOTS,"Range size / score threads exceeds RBP_MAX_SLOTS slots per thread");
         const uint32_t list_cap=min(k,32*slots_per_thread);
         const uint32_t multiplicity=rbp_max_multiplicity(index);
+        require(!two_halves || (W==2*HALF_RANGE_WIDTH && !index.postings_cap && multiplicity<=1),
+                "Two-half filter requires uniform W=256 and unique term/document pairs");
         uint32_t max_terms=0;uint64_t max_score_bound=0;unordered_set<string> qids;
         vector<uint32_t> bound_bits(count,0);
         for (uint32_t qi=0;qi<count;++qi) {
@@ -118,7 +122,11 @@ int main(int argc,char** argv) {
         vector<uint8_t> block_max_host(index.blocks(),0);
         for (size_t b=0;b<index.blocks();++b)
             for (uint32_t j=0;j<index.block_count[b];++j) block_max_host[b]=max(block_max_host[b],index.impacts[size_t(index.block_value_start[b])+j]);
+        const auto half_max_host=two_halves ? make_half_max(index) : vector<HalfMax>{};
+        const uint32_t half_grid=(R+HALF_FILTER_WARPS-1)/HALF_FILTER_WARPS;
         cuda_checked(cudaSetDevice(gpu));cudaDeviceProp properties{};cuda_checked(cudaGetDeviceProperties(&properties,gpu));
+        ostringstream uuid;
+        for (unsigned char byte:properties.uuid.bytes) uuid<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
         size_t free_before=0,free_after=0,device_total=0;cuda_checked(cudaMemGetInfo(&free_before,&device_total));
         const size_t shared_bytes=size_t(warps)*list_cap*8+size_t(W)*4;
         require(cudaFuncSetAttribute(score_ranges,cudaFuncAttributeMaxDynamicSharedMemorySize,int(shared_bytes))==cudaSuccess,
@@ -133,15 +141,26 @@ int main(int argc,char** argv) {
         GpuArray<uint16_t> block_count(index.blocks()),tie_rank(N),rank_slot(N);
         GpuArray<uint32_t> range_start(index.range_start.size());range_start.upload(index.range_start);
         GpuArray<uint8_t> block_width(index.blocks()),impacts(index.impacts.size()),block_max(index.blocks());
+        GpuArray<HalfMax> half_max(half_max_host.size());
+        if (two_halves) half_max.upload(half_max_host);
         lookup_first.upload(index.lookup_first);lookup_range.upload(index.lookup_range);value_start.upload(index.block_value_start);
         encoded.upload(index.encoded);bit_start.upload(index.block_bit_start);ids.upload(index.ids);
         block_count.upload(index.block_count);block_width.upload(index.block_width);impacts.upload(index.impacts);block_max.upload(block_max_host);
         tie_rank.upload(tie_rank_host);rank_slot.upload(rank_slot_host);
         const RbpView view{lookup_first.ptr,lookup_range.ptr,bit_start.ptr,value_start.ptr,block_count.ptr,block_width.ptr,encoded.ptr,impacts.ptr,ids.ptr,tie_rank.ptr,rank_slot.ptr,range_start.ptr,N,W,R};
-        const uint64_t shared_device_bytes=index.posting_bytes()+ids.count*8+(tie_rank.count+rank_slot.count)*2+range_start.count*4+block_max.count;
+        const uint64_t shared_device_bytes=index.posting_bytes()+ids.count*8+(tie_rank.count+rank_slot.count)*2+range_start.count*4+block_max.count+half_max.count*sizeof(HalfMax);
+        const uint64_t slot_device_bytes=PruneSlot::device_bytes(R,warps,k);
+        if (batch>256) {
+            size_t free_for_slots=0;
+            cuda_checked(cudaMemGetInfo(&free_for_slots,&device_total));
+            constexpr uint64_t reserve=uint64_t(1)<<30;
+            require(free_for_slots>=slot_device_bytes*batch+reserve,
+                    "Large batch needs "+to_string(slot_device_bytes*batch)+" slot bytes plus 1 GiB headroom; "+
+                    to_string(free_for_slots)+" device bytes are free after loading the index");
+        }
         vector<unique_ptr<PruneSlot>> slots;
         for (uint32_t s=0;s<batch;++s) slots.push_back(make_unique<PruneSlot>(R,warps,k,wanted));
-        const uint64_t slot_device_bytes=slots[0]->device_bytes(),tracked_allocation_bytes=shared_device_bytes+slot_device_bytes*batch;
+        const uint64_t tracked_allocation_bytes=shared_device_bytes+slot_device_bytes*batch;
         cuda_checked(cudaMemGetInfo(&free_after,&device_total));
         const uint64_t device_used_delta=free_before>free_after ? free_before-free_after : 0;
         const string execution_marks=streams
@@ -149,9 +168,16 @@ int main(int argc,char** argv) {
             : ",\"execution\":\"sequential-control;one-pipeline-per-query;each-collected-before-next-launch\"";
         string cpu_affinity="unknown",status_line;ifstream status("/proc/self/status");
         while (getline(status,status_line)) if (status_line.rfind("Cpus_allowed_list:",0)==0) { istringstream affinity(status_line.substr(18));affinity>>cpu_affinity; }
+        const string filter_config=two_halves
+            ? ",\"half_range_filter\":\"coarse-survivors-warp-per-range\",\"half_range_positions\":"+to_string(HALF_RANGE_WIDTH)
+              +",\"half_range_max_bytes\":"+to_string(half_max.count*sizeof(HalfMax))
+            : "";
+        string schedule="seeded-range-bound-pruning;bound-lt-theta-skipped;persistent-work-list";
+        if (two_halves) schedule+=";two-half-bound-lt-theta-skipped";
+        const string gpu_config=two_halves ? ",\"gpu_uuid\":"+research_quote(uuid.str()) : "";
         research_gate("cuda-range-prune",N,count,k,gpu,argv[1],argv[2],
-            ",\"batch_size\":"+to_string(batch)+",\"execution_mode\":"+research_quote(mode)+",\"query_argument_bytes\":"+to_string(sizeof(QueryArgs))+",\"vocab\":"+to_string(index.vocab)+",\"nnz\":"+to_string(index.impacts.size())+",\"max_conservative_score_bound\":"+to_string(max_score_bound)+",\"range_size\":"+to_string(W)+",\"postings_cap\":"+to_string(index.postings_cap)+",\"ranges\":"+to_string(R)+",\"blocks\":"+to_string(index.blocks())+",\"score_threads\":"+to_string(threads)+",\"merge_threads\":"+to_string(merge_threads)+",\"max_supported_k\":"+to_string(RBP_MAX_K)+",\"max_query_terms\":"+to_string(max_terms)+",\"max_supported_terms\":"+to_string(RBP_MAX_TERMS)+",\"max_term_document_multiplicity\":"+to_string(multiplicity)+",\"slots_per_thread\":"+to_string(slots_per_thread)+",\"warp_list_capacity\":"+to_string(list_cap)+",\"shared_bytes\":"+to_string(shared_bytes)+",\"seed_ranges\":"+to_string(seed_ranges)+",\"score_grid_blocks\":"+to_string(grid)+",\"shared_device_bytes\":"+to_string(shared_device_bytes)+",\"slot_device_bytes\":"+to_string(slot_device_bytes)+",\"tracked_allocation_bytes\":"+to_string(tracked_allocation_bytes)+",\"verify_scores\":"+to_string(verify)+",\"warmup_rounds\":"+to_string(warmups)+",\"repeats\":"+to_string(rounds)+",\"cpu_affinity\":"+research_quote(cpu_affinity)+",\"index_sha256\":"+research_quote(sha_hex(index.file_sha))+",\"source_gsp_sha256\":"+research_quote(sha_hex(index.source_sha)),
-            ",\"layout\":\"range-split-bitpacked-positions-term-major\",\"schedule\":\"seeded-range-bound-pruning;bound-lt-theta-skipped;persistent-work-list\",\"bound\":\"weight*block-max-impact*max-multiplicity-uint32\",\"bounds_kernel\":\"term-major-atomic-add\",\"seeds\":\"largest-bounds-ties-lower-range-radix-select-12bit-from-bound-bits-tiled-scan\",\"merge_filter\":\"theta-filtered-lists-below-seeded-theta-dropped\",\"isolation\":\"per-query-slot:bounds,marks,work,state,candidates,heads,scratch,output,stream,pinned-results,events\",\"batch_formation\":\"consecutive-queries;complete-before-timing;no-wait-time\",\"completion\":\"event-query-polling-from-batch-start\",\"result_transfer\":\"topk-only-async-pinned\""+execution_marks,
+            ",\"batch_size\":"+to_string(batch)+",\"execution_mode\":"+research_quote(mode)+",\"query_argument_bytes\":"+to_string(sizeof(QueryArgs))+",\"vocab\":"+to_string(index.vocab)+",\"nnz\":"+to_string(index.impacts.size())+",\"max_conservative_score_bound\":"+to_string(max_score_bound)+",\"range_size\":"+to_string(W)+",\"postings_cap\":"+to_string(index.postings_cap)+",\"ranges\":"+to_string(R)+",\"blocks\":"+to_string(index.blocks())+",\"score_threads\":"+to_string(threads)+",\"merge_threads\":"+to_string(merge_threads)+",\"max_supported_k\":"+to_string(RBP_MAX_K)+",\"max_query_terms\":"+to_string(max_terms)+",\"max_supported_terms\":"+to_string(RBP_MAX_TERMS)+",\"max_term_document_multiplicity\":"+to_string(multiplicity)+",\"slots_per_thread\":"+to_string(slots_per_thread)+",\"warp_list_capacity\":"+to_string(list_cap)+",\"shared_bytes\":"+to_string(shared_bytes)+",\"seed_ranges\":"+to_string(seed_ranges)+",\"score_grid_blocks\":"+to_string(grid)+",\"shared_device_bytes\":"+to_string(shared_device_bytes)+",\"slot_device_bytes\":"+to_string(slot_device_bytes)+",\"tracked_allocation_bytes\":"+to_string(tracked_allocation_bytes)+",\"verify_scores\":"+to_string(verify)+",\"warmup_rounds\":"+to_string(warmups)+",\"repeats\":"+to_string(rounds)+",\"cpu_affinity\":"+research_quote(cpu_affinity)+",\"index_sha256\":"+research_quote(sha_hex(index.file_sha))+",\"source_gsp_sha256\":"+research_quote(sha_hex(index.source_sha))+filter_config+gpu_config,
+            ",\"layout\":\"range-split-bitpacked-positions-term-major\",\"schedule\":"+research_quote(schedule)+",\"bound\":\"weight*block-max-impact*max-multiplicity-uint32\",\"bounds_kernel\":\"term-major-atomic-add\",\"seeds\":\"largest-bounds-ties-lower-range-radix-select-12bit-from-bound-bits-tiled-scan\",\"merge_filter\":\"theta-filtered-lists-below-seeded-theta-dropped\",\"isolation\":\"per-query-slot:bounds,marks,work,state,candidates,heads,scratch,output,stream,pinned-results,events\",\"batch_formation\":\"consecutive-queries;complete-before-timing;no-wait-time\",\"completion\":\"event-query-polling-from-batch-start\",\"result_transfer\":\"topk-only-async-pinned\""+execution_marks,
             "uint32-guarded-exact-widened-uint64","GSP-CAP32-U32GUARDED-NUMERIC-TIES-v1");
         require(!filesystem::exists(argv[3])&&!filesystem::exists(argv[4]),"Refusing to overwrite results");
         ofstream csv(argv[3]),top(argv[4]);require(bool(csv)&&bool(top),"Cannot create result files");
@@ -187,7 +213,14 @@ int main(int argc,char** argv) {
                         }
                         select_seeds<<<1,SELECT_THREADS,0,slot.stream>>>(slot.bound.ptr,R,seed_ranges,bound_bits[qi],slot.epoch,slot.mark.ptr,slot.work.ptr,slot.state.ptr);cuda_checked(cudaGetLastError());
                         if (seeds) { score_ranges<<<seed_grid,threads,shared_bytes,slot.stream>>>(view,slot.args,k,list_cap,0,slot.state.ptr,slot.work.ptr,slot.candidates.ptr,slot.heads.ptr,slot.scratch.ptr,slot.merged.ptr);cuda_checked(cudaGetLastError()); }
-                        compact_kept<<<bound_grid,BOUND_THREADS,0,slot.stream>>>(slot.bound.ptr,slot.mark.ptr,slot.epoch,R,slot.work.ptr,slot.state.ptr);cuda_checked(cudaGetLastError());
+                        if (two_halves) {
+                            compact_kept_two_halves<<<half_grid,BOUND_THREADS,0,slot.stream>>>(
+                                view,slot.args,half_max.ptr,slot.bound.ptr,slot.mark.ptr,slot.epoch,slot.work.ptr,slot.state.ptr);
+                        } else {
+                            compact_kept<<<bound_grid,BOUND_THREADS,0,slot.stream>>>(
+                                slot.bound.ptr,slot.mark.ptr,slot.epoch,R,slot.work.ptr,slot.state.ptr);
+                        }
+                        cuda_checked(cudaGetLastError());
                         score_ranges<<<grid,threads,shared_bytes,slot.stream>>>(view,slot.args,k,list_cap,1,slot.state.ptr,slot.work.ptr,slot.candidates.ptr,slot.heads.ptr,slot.scratch.ptr,slot.merged.ptr);cuda_checked(cudaGetLastError());
                         cuda_checked(cudaMemcpyAsync(slot.winners.ptr,slot.merged.ptr,size_t(wanted)*sizeof(GpuCandidate),cudaMemcpyDeviceToHost,slot.stream));
                     }
@@ -245,7 +278,12 @@ int main(int argc,char** argv) {
                             if (pool.size()>=k) { nth_element(pool.begin(),pool.begin()+(k-1),pool.end(),greater<uint64_t>());theta=pool[k-1]; }
                             uint64_t want_ranges=seeds,want_postings=0,want_merged=seeds;
                             for (uint32_t i=0;i<seeds;++i) want_postings+=post[order[i]];
+                            vector<uint8_t> source_maxima(two_halves && theta ? index.vocab : 0);
                             for (uint32_t i=seeds;i<R;++i) if (ub[order[i]]>=theta) {
+                                const uint32_t range=order[i];
+                                if (two_halves && theta &&
+                                    source_half_bound(source,weights,index.range_start[range],index.range_start[range+1],
+                                                      source_maxima)<theta) continue;
                                 ++want_ranges;want_postings+=post[order[i]];
                                 uint64_t best=0;
                                 for (uint32_t d=index.range_start[order[i]];d<index.range_start[order[i]+1];++d) best=max(best,reference[d]);

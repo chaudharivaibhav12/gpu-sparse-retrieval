@@ -53,8 +53,9 @@ struct V3Slot {
     V3Slot(const V3Slot&)=delete;
     V3Slot& operator=(const V3Slot&)=delete;
     ~V3Slot() { if (stream) cudaStreamDestroy(stream); }
-    uint64_t device_bytes() const {
-        return (candidates.count+scratch.count+merged.count)*sizeof(GpuCandidate)+heads.count*2+(finished.count+theta.count+lengths.count)*4+merge_keys.count*8;
+    static uint64_t device_bytes(uint32_t ranges,uint32_t warps,uint32_t k) {
+        return uint64_t(k)*(uint64_t(ranges)*(sizeof(GpuCandidate)+8)+(warps+1)*sizeof(GpuCandidate))
+            +uint64_t(ranges)*6+8;
     }
     // Fill every device buffer the kernel must overwrite, so a result cannot
     // depend on an earlier launch. The counter and theta are not touched: both
@@ -78,7 +79,7 @@ int main(int argc,char** argv) {
         require(mode=="sequential"||mode=="streams","MODE must be sequential or streams");
         const bool streams=mode=="streams";
         const bool radix=k>=radix_min_k;
-        require(k<=RBP_MAX_K&&verify<=2&&rounds>0&&threads>=32&&threads<=32*RBP_MAX_WARPS&&threads%32==0&&batch>=1&&batch<=256,"Unsupported setting");
+        require(k<=RBP_MAX_K&&verify<=2&&rounds>0&&threads>=32&&threads<=32*RBP_MAX_WARPS&&threads%32==0&&batch>=1&&batch<=500,"Unsupported setting");
         // VERIFY=1: buffer poisoning, counter/theta checks and the in-driver CPU reference.
         // VERIFY=2: buffer poisoning and counter/theta checks only (answers are
         //           checked outside the driver against the oracle file).
@@ -157,9 +158,17 @@ int main(int argc,char** argv) {
                            global_rank.ptr,rank_doc.ptr};
         const uint64_t shared_device_bytes=index.posting_bytes()+ids.count*8+(tie_rank.count+rank_slot.count)*2+(range_start.count+global_rank.count+rank_doc.count)*4;
         // One slot per query of a batch; nothing mutable is shared between slots.
+        const uint64_t slot_device_bytes=V3Slot::device_bytes(R,warps,k);
+        if (batch>256) {
+            size_t free_for_slots=0;
+            cuda_checked(cudaMemGetInfo(&free_for_slots,&device_total));
+            constexpr uint64_t reserve=uint64_t(1)<<30;
+            require(free_for_slots>=slot_device_bytes*batch+reserve,
+                    "Large batch needs "+to_string(slot_device_bytes*batch)+" slot bytes plus 1 GiB headroom; "+
+                    to_string(free_for_slots)+" device bytes are free after loading the index");
+        }
         vector<unique_ptr<V3Slot>> slots;
         for (uint32_t s=0;s<batch;++s) slots.push_back(make_unique<V3Slot>(R,warps,k,wanted));
-        const uint64_t slot_device_bytes=slots[0]->device_bytes();
         cuda_checked(cudaMemGetInfo(&free_after,&device_total));
         const uint64_t device_used_delta=free_before>free_after ? free_before-free_after : 0;
         // Bytes of the device buffers this program allocates itself. Not a
