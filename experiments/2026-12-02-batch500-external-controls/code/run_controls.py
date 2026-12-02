@@ -217,8 +217,10 @@ def execute(arm, stage, argv, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("gsp", "queries", "oracle", "split", "gs-python", "upstream", "runner", "output"):
+    for name in ("gsp", "queries", "oracle", "split", "upstream", "runner", "output"):
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
+    # Executing the resolved target of a venv symlink bypasses pyvenv.cfg.
+    parser.add_argument("--gs-python", type=lambda value: Path(os.path.abspath(value)), required=True)
     for name in ("bmp-index", "pisa", "bmp-build"):
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve())
     parser.add_argument("--gpu-only", action="store_true", help="Defer the CPU control")
@@ -245,8 +247,24 @@ def main():
     commit = git("rev-parse", "HEAD")
     from common import PREVIOUS_GS
     adapter = EXP / "code/gpusparse_batch.py"
+    interpreter_probe = (
+        "import json,sys,torch,triton,numpy,scipy;"
+        "print(json.dumps(dict(prefix=sys.prefix,base_prefix=sys.base_prefix,"
+        "torch_version=torch.__version__,triton_version=triton.__version__,"
+        "numpy_version=numpy.__version__,scipy_version=scipy.__version__,"
+        "torch_cuda_version=torch.version.cuda)))"
+    )
+    interpreter_env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    interpreter_state = json.loads(subprocess.check_output(
+        [str(a.gs_python), "-c", interpreter_probe], env=interpreter_env, text=True, timeout=60))
+    check(interpreter_state["prefix"] != interpreter_state["base_prefix"],
+          "GPUSparse Python must enter its virtual environment")
+    gp_config = P["runtime"]["G"]["config"]
+    for key in ("torch_version", "triton_version", "numpy_version", "scipy_version", "torch_cuda_version"):
+        check(interpreter_state[key] == gp_config[key], f"GPUSparse dependency drift: {key}")
     gp = dict(source_commit=commit, interpreter=str(a.gs_python), binary_sha256=digest(a.gs_python),
               adapter_sha256=digest(adapter), parent_sha256=digest(PREVIOUS_GS / "gs_batch.py"),
+              interpreter_state=interpreter_state,
               dependency_pins={key: value for key, value in P["runtime"]["G"]["config"].items()
                                if key.endswith("_version") or key.startswith("native_")})
     builds = {"G": gp}
