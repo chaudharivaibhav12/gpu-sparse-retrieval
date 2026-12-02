@@ -217,11 +217,14 @@ def execute(arm, stage, argv, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("gsp", "bmp-index", "queries", "pisa", "oracle", "split", "gs-python",
-                 "upstream", "bmp-build", "runner", "output"):
+    for name in ("gsp", "queries", "oracle", "split", "gs-python", "upstream", "runner", "output"):
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
+    for name in ("bmp-index", "pisa", "bmp-build"):
+        parser.add_argument("--" + name, type=lambda value: Path(value).resolve())
+    parser.add_argument("--gpu-only", action="store_true", help="Defer the CPU control")
     parser.add_argument("--cpu", required=True, type=int, choices=(6,))
     a = parser.parse_args()
+    check(a.gpu_only or all((a.bmp_index, a.pisa, a.bmp_build)), "BMP files required for the combined run")
     check(socket.gethostname().split(".")[0] == P["host"], "Expected cuda5")
     check(git("branch", "--show-current") == "exp/vaibhav/2026-12-02-batch500-external-controls",
           "Expected the committed experiment branch")
@@ -230,30 +233,37 @@ def main():
     check(re.fullmatch(r"[A-Za-z0-9_-]+", a.output.name), "Use a ledger-safe run directory name")
     check(a.output.parent == ROOT / "results" / EXP.name, "Expected the canonical experiment results path")
     for role, wanted in P["input_sha256"].items():
+        if a.gpu_only and role in {"bmp_index", "pisa"}:
+            continue
         check(digest(getattr(a, role)) == wanted, f"Input hash mismatch: {role}")
     qids = [line.split("\t", 1)[0] for line in a.queries.read_text().splitlines()]
     check(len(qids) == len(set(qids)) == 500, "Bad query membership")
     with a.split.open(newline="", encoding="utf-8") as stream:
         selected = [row["query_id"] for row in csv.DictReader(stream, delimiter="\t") if row["split"] == "calibration"]
-    check(selected == qids == [line.split(":", 1)[0].strip() for line in a.pisa.read_text().splitlines()],
-          "Query order differs between the pinned representations")
+    check(selected == qids, "Query order differs from the pinned split")
     expected = oracle(a.oracle, qids)
     commit = git("rev-parse", "HEAD")
-    bmp = json.loads(a.bmp_build.read_text(encoding="utf-8"))
-    check(bmp["source_commit"] == commit and digest(bmp["binary"]) == bmp["binary_sha256"], "Wrong BMP build")
     from common import PREVIOUS_GS
     adapter = EXP / "code/gpusparse_batch.py"
     gp = dict(source_commit=commit, interpreter=str(a.gs_python), binary_sha256=digest(a.gs_python),
               adapter_sha256=digest(adapter), parent_sha256=digest(PREVIOUS_GS / "gs_batch.py"),
               dependency_pins={key: value for key, value in P["runtime"]["G"]["config"].items()
                                if key.endswith("_version") or key.startswith("native_")})
-    builds = {"G": gp, "C": bmp}
+    builds = {"G": gp}
+    if not a.gpu_only:
+        check(qids == [line.split(":", 1)[0].strip() for line in a.pisa.read_text().splitlines()],
+              "Query order differs between the pinned representations")
+        bmp = json.loads(a.bmp_build.read_text(encoding="utf-8"))
+        check(bmp["source_commit"] == commit and digest(bmp["binary"]) == bmp["binary_sha256"], "Wrong BMP build")
+        builds["C"] = bmp
     check(a.cpu in os.sched_getaffinity(0) and len(os.sched_getaffinity(0)) >= 2, "Unavailable scorer CPU")
     os.sched_setaffinity(0, os.sched_getaffinity(0) - {a.cpu})
     a.output.mkdir(parents=True, exist_ok=False)
     ledger = [sys.executable, str(a.runner), "--root", str(ROOT)]
-    order = [(f"correct-{arm}", arm, False) for arm in "GC"]
-    order += [(f"pair{i}-{arm}", arm, True) for i, pair in enumerate(P["process_order"], 1) for arm in pair]
+    arms = "G" if a.gpu_only else "GC"
+    order = [(f"correct-{arm}", arm, False) for arm in arms]
+    order += [(f"pair{i}-{arm}", arm, True) for i, pair in enumerate(P["process_order"], 1)
+              for arm in pair if arm in arms]
     archived = {}
     for stage, arm, timing in order:
         print(stage, flush=True)
@@ -275,7 +285,7 @@ def main():
         if timing:
             archived[stage] = item
     summary = {}
-    for arm in "GC":
+    for arm in arms:
         durations = [time_ms for key, value in archived.items() if key.endswith("-" + arm)
                      for time_ms in value["batch_wall_ms"]]
         check(len(durations) == len(P["process_order"]) * P["rounds"], f"Incomplete timings: {arm}")
@@ -287,7 +297,7 @@ def main():
            if path.is_file()}
     check(jit, "No Triton JIT artifacts were retained")
     new_json(a.output / "jit-sha256.json", jit)
-    new_json(a.output / "summary.json", dict(controls=summary, raw_per_process=archived))
+    new_json(a.output / "summary.json", dict(gpu_only=a.gpu_only, controls=summary, raw_per_process=archived))
 
 
 if __name__ == "__main__":
