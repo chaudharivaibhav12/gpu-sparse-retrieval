@@ -215,36 +215,7 @@ def execute(arm, stage, argv, args):
     return receipt["id"], max((row.get("gpu_own_mib", 0) for row in samples), default=0)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("gsp", "queries", "oracle", "split", "upstream", "runner", "output"):
-        parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
-    # Executing the resolved target of a venv symlink bypasses pyvenv.cfg.
-    parser.add_argument("--gs-python", type=lambda value: Path(os.path.abspath(value)), required=True)
-    for name in ("bmp-index", "pisa", "bmp-build"):
-        parser.add_argument("--" + name, type=lambda value: Path(value).resolve())
-    parser.add_argument("--gpu-only", action="store_true", help="Defer the CPU control")
-    parser.add_argument("--cpu", required=True, type=int, choices=(6,))
-    a = parser.parse_args()
-    check(a.gpu_only or all((a.bmp_index, a.pisa, a.bmp_build)), "BMP files required for the combined run")
-    check(socket.gethostname().split(".")[0] == P["host"], "Expected cuda5")
-    check(git("branch", "--show-current") == "exp/vaibhav/2026-12-02-batch500-external-controls",
-          "Expected the committed experiment branch")
-    check(not git("status", "--porcelain", "-uno"), "Commit the experiment before measuring")
-    check(a.runner.is_file() and (ROOT / "research/policy.json").is_file(), "Missing private runner or policy")
-    check(re.fullmatch(r"[A-Za-z0-9_-]+", a.output.name), "Use a ledger-safe run directory name")
-    check(a.output.parent == ROOT / "results" / EXP.name, "Expected the canonical experiment results path")
-    for role, wanted in P["input_sha256"].items():
-        if a.gpu_only and role in {"bmp_index", "pisa"}:
-            continue
-        check(digest(getattr(a, role)) == wanted, f"Input hash mismatch: {role}")
-    qids = [line.split("\t", 1)[0] for line in a.queries.read_text().splitlines()]
-    check(len(qids) == len(set(qids)) == 500, "Bad query membership")
-    with a.split.open(newline="", encoding="utf-8") as stream:
-        selected = [row["query_id"] for row in csv.DictReader(stream, delimiter="\t") if row["split"] == "calibration"]
-    check(selected == qids, "Query order differs from the pinned split")
-    expected = oracle(a.oracle, qids)
-    commit = git("rev-parse", "HEAD")
+def gpusparse_build(a, commit):
     from common import PREVIOUS_GS
     adapter = EXP / "code/gpusparse_batch.py"
     interpreter_probe = (
@@ -267,7 +238,45 @@ def main():
               interpreter_state=interpreter_state,
               dependency_pins={key: value for key, value in P["runtime"]["G"]["config"].items()
                                if key.endswith("_version") or key.startswith("native_")})
-    builds = {"G": gp}
+    return gp
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("gsp", "queries", "oracle", "split", "runner", "output"):
+        parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
+    # Executing the resolved target of a venv symlink bypasses pyvenv.cfg.
+    parser.add_argument("--gs-python", type=lambda value: Path(os.path.abspath(value)))
+    for name in ("bmp-index", "pisa", "bmp-build", "upstream"):
+        parser.add_argument("--" + name, type=lambda value: Path(value).resolve())
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--gpu-only", action="store_true", help="Defer the CPU control")
+    selection.add_argument("--cpu-only", action="store_true", help="Time only the guarded CPU BMP control")
+    parser.add_argument("--cpu", required=True, type=int, choices=(6,))
+    a = parser.parse_args()
+    check(a.gpu_only or all((a.bmp_index, a.pisa, a.bmp_build)), "Missing required BMP inputs")
+    check(a.cpu_only or all((a.gs_python, a.upstream)), "GPUSparse interpreter and upstream required")
+    check(socket.gethostname().split(".")[0] == P["host"], "Expected cuda5")
+    check(git("branch", "--show-current") == "exp/vaibhav/2026-12-02-batch500-external-controls",
+          "Expected the committed experiment branch")
+    check(not git("status", "--porcelain", "-uno"), "Commit the experiment before measuring")
+    check(a.runner.is_file() and (ROOT / "research/policy.json").is_file(), "Missing private runner or policy")
+    check(re.fullmatch(r"[A-Za-z0-9_-]+", a.output.name), "Use a ledger-safe run directory name")
+    check(a.output.parent == ROOT / "results" / EXP.name, "Expected the canonical experiment results path")
+    for role, wanted in P["input_sha256"].items():
+        if a.gpu_only and role in {"bmp_index", "pisa"}:
+            continue
+        check(digest(getattr(a, role)) == wanted, f"Input hash mismatch: {role}")
+    qids = [line.split("\t", 1)[0] for line in a.queries.read_text().splitlines()]
+    check(len(qids) == len(set(qids)) == 500, "Bad query membership")
+    with a.split.open(newline="", encoding="utf-8") as stream:
+        selected = [row["query_id"] for row in csv.DictReader(stream, delimiter="\t") if row["split"] == "calibration"]
+    check(selected == qids, "Query order differs from the pinned split")
+    expected = oracle(a.oracle, qids)
+    commit = git("rev-parse", "HEAD")
+    builds = {}
+    if not a.cpu_only:
+        builds["G"] = gpusparse_build(a, commit)
     if not a.gpu_only:
         check(qids == [line.split(":", 1)[0].strip() for line in a.pisa.read_text().splitlines()],
               "Query order differs between the pinned representations")
@@ -278,7 +287,7 @@ def main():
     os.sched_setaffinity(0, os.sched_getaffinity(0) - {a.cpu})
     a.output.mkdir(parents=True, exist_ok=False)
     ledger = [sys.executable, str(a.runner), "--root", str(ROOT)]
-    arms = "G" if a.gpu_only else "GC"
+    arms = "C" if a.cpu_only else "G" if a.gpu_only else "GC"
     order = [(f"correct-{arm}", arm, False) for arm in arms]
     order += [(f"pair{i}-{arm}", arm, True) for i, pair in enumerate(P["process_order"], 1)
               for arm in pair if arm in arms]
@@ -310,12 +319,14 @@ def main():
         summary[arm] = dict(batches=len(durations), median_batch_ms=median(durations),
                             p95_batch_ms=quantiles(durations, n=100, method="inclusive")[94],
                             aggregate_qps=500000 * len(durations) / math.fsum(durations))
-    cache = a.output / "triton-cache"
-    jit = {path.relative_to(cache).as_posix(): digest(path) for path in sorted(cache.rglob("*"))
-           if path.is_file()}
-    check(jit, "No Triton JIT artifacts were retained")
-    new_json(a.output / "jit-sha256.json", jit)
-    new_json(a.output / "summary.json", dict(gpu_only=a.gpu_only, controls=summary, raw_per_process=archived))
+    if "G" in arms:
+        cache = a.output / "triton-cache"
+        jit = {path.relative_to(cache).as_posix(): digest(path) for path in sorted(cache.rglob("*"))
+               if path.is_file()}
+        check(jit, "No Triton JIT artifacts were retained")
+        new_json(a.output / "jit-sha256.json", jit)
+    new_json(a.output / "summary.json", dict(gpu_only=a.gpu_only, cpu_only=a.cpu_only,
+                                            controls=summary, raw_per_process=archived))
 
 
 if __name__ == "__main__":
