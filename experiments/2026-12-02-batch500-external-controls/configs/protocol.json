@@ -1,0 +1,120 @@
+{
+  "base": "daeed9a614cad1bde54cddef21c12ecca1970ea8",
+  "host": "cuda5",
+  "gpu_uuid": "GPU-ab7b89ba-5664-fd05-e352-a4bc034e5ff7",
+  "docs": 8841823,
+  "queries": 500,
+  "k": 10,
+  "warmups": 3,
+  "rounds": 20,
+  "process_order": [
+    "GC",
+    "CG",
+    "GC",
+    "CG"
+  ],
+  "original_ab_commit": "8acf2b1c6456ad0eace0801c09b016c9cd09e6c0",
+  "input_sha256": {
+    "gsp": "e838dfbf78855ea48242f89ee9a8e3596830926e31f0864377c279f77fd754ac",
+    "bmp_index": "eaf549b82636dba01287ebd7e9128244f1cbc8d85af233c9587a4a7c205df94d",
+    "queries": "150917d784f009fddb453a1635bc62d3ec238c4a101347d46914adaad371d091",
+    "pisa": "0ac4ad355c198fffa65a94ec4ae23da19a0fbea5978a690f343e850fdb7a00d9",
+    "oracle": "7a63bb5214891b0c820d7d8205a16701b473292f2f3bf6b05fc0c2494ff2b6ed",
+    "split": "650a121bf25d71beee4e2be8d05228ce8d700b2a866d8c8ba996e0ec53ce33d1"
+  },
+  "source_pins": {
+    "gpusparse_driver": "fe7807726cd0bcd413965430a45a735c293228069aa95cbe494f5342229e646c",
+    "bmp_driver": "9594d27eb6455c2e8a7d0abc1975260dfc90d8be8cc6e07d930cdf86e02e8f92"
+  },
+  "historical_receipts": {
+    "G": "20261123-cuda5-gsb-02/timing-r0-gs-canonical-k1000-b500",
+    "C": "RUN-9f714694d319"
+  },
+  "runtime": {
+    "G": {
+      "config": {
+        "mode": "gpusparse-chunked-canonical",
+        "docs": 8841823,
+        "nnz": 1049282186,
+        "query_count": 500,
+        "query_tensor_width": 95,
+        "requested_k": 10,
+        "batch_size": 500,
+        "doc_chunk": 131072,
+        "block_pl": 128,
+        "max_candidates": 8192,
+        "repeats": 20,
+        "warmup_rounds": 3,
+        "native_revision": "92bb87b36f10e78ab39c81e9db2412dbb7a3b650",
+        "native_sha256": {
+          "triton_kernel_chunked.py": "444457e5ba207a0cf231693fdf6a3223c716fac1b4a19f03d59c5ef3adcdb761",
+          "fused_topk.py": "e0ac84cc83a847267ce855aab7965326df8e68b6125d953e43a42b3eb7a24546"
+        },
+        "driver_sha256": "fe7807726cd0bcd413965430a45a735c293228069aa95cbe494f5342229e646c",
+        "gpu_name": "NVIDIA GeForce RTX 4070",
+        "torch_version": "2.6.0+cu126",
+        "triton_version": "3.2.0",
+        "numpy_version": "2.2.6",
+        "scipy_version": "1.15.3",
+        "torch_cuda_version": "12.6",
+        "document_gpu_dtype": "torch.uint8",
+        "torch_num_threads": 1,
+        "gpu_uuid": "GPU-ab7b89ba-5664-fd05-e352-a4bc034e5ff7",
+        "max_conservative_score_bound": 180540,
+        "omp_threads": "1",
+        "torch_interop_threads": 1
+      },
+      "behavior": {
+        "contract": "GSP-CAP32-F32GUARDED-NUMERIC-TIES-v1",
+        "timing": "padding-and-upload-through-host-scores-and-original-ids",
+        "arithmetic": "float32-guarded-exact-integer-sums",
+        "document_impacts": "uint8-exact",
+        "query_policy": "BMP-f32-ceil-cap32",
+        "tie_order": "score_desc_original_numeric_id_asc",
+        "eligibility": "all_documents",
+        "batch_execution": "one-batch;chunked-document-axis;merge-all-chunks"
+      }
+    },
+    "C": {
+      "config": {
+        "mode": "bmp-guarded-u32-batch",
+        "docs": 8841823,
+        "query_count": 500,
+        "k": 10,
+        "block_size": 32,
+        "warmups": 3,
+        "repeats": 20,
+        "rayon_threads": 1,
+        "alpha": 1.0,
+        "beta": 1.0,
+        "order": "file-order",
+        "boundary": "prepared-batch-through-host-numeric-topk",
+        "score_bits": 32,
+        "bound_score_bits": 32,
+        "heap_score_bits": 32,
+        "original_id_bits": 64,
+        "vocab": 28679,
+        "nnz": 1049282186,
+        "max_query_terms": 95,
+        "max_conservative_score_bound": 180540,
+        "index_domain_verified": true,
+        "batch_size": 500
+      },
+      "behavior": {
+        "contract": "GSP-CAP32-U32GUARDED-NUMERIC-TIES-v1",
+        "arithmetic": "uint32-guarded-exact-widened-uint64",
+        "document_impacts": "uint8-exact",
+        "query_policy": "BMP-f32-ceil-cap32",
+        "tie_order": "score_desc_original_numeric_id_asc",
+        "eligibility": "all_documents",
+        "resident_context": "numeric-ids-and-zero-order",
+        "bounds": "raw",
+        "selection": "sorted-score-width-block-candidates",
+        "index_validation": "full-forward-unique-terms-and-conservative-raw-bounds-v1",
+        "query_validation": "whole-file-cap32-max128-unique-prepared-terms-u64-bound-before-retrieval",
+        "output_arithmetic": "uint64-widened-inside-query-timer",
+        "batch_execution": "one-batch;serial-file-order;single-scorer-thread"
+      }
+    }
+  }
+}
