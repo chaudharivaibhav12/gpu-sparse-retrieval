@@ -54,6 +54,7 @@ def main():
     parser.add_argument("--model-only", action="store_true")
     parser.add_argument("--tool", type=Path)
     parser.add_argument("--scorer", type=Path)
+    parser.add_argument("--batch-scorer", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     ids, docs, queries = make_fixture()
@@ -95,6 +96,36 @@ def main():
                 assert all(actual[k] == "0" for k in ("ordered_id_mismatches", "result_score_mismatches", "schedule_mismatches"))
     kind = "model" if args.model_only else "CUDA"
     print(f"PASS: {checks} {kind} query checks across both filter settings")
+    if args.batch_scorer and not args.model_only:
+        # Exercise all 500 slots and reuse them in the next round. The five
+        # patterns check equality at theta, empty queries and the partial range.
+        expanded = {f"{qid}-{i}": weights for i in range(100) for qid, weights in queries.items()}
+        batch_queries = args.output / "batch-500-queries.tsv"
+        batch_queries.write_text("".join(qid + "".join(f"\t{t}:{w}" for t, w in weights.items()) + "\n"
+                                         for qid, weights in expanded.items()), encoding="utf-8")
+        expected = {qid: reference(ids, docs, weights, 1, 1, True)
+                    for qid, weights in expanded.items()}
+        timing, top = (args.output / name for name in ("batch-500.csv", "batch-500.tsv"))
+        fixtures.run([args.batch_scorer, rbp, batch_queries, timing, top, 500, 1,
+                      0, 1, 2, 0, 256, 256, gsp, 1, "streams", 500, "two-halves"])
+        with timing.open(newline="") as file:
+            rows = list(csv.DictReader(file))
+        with top.open(newline="") as file:
+            winners = list(csv.DictReader(file, delimiter="\t"))
+        assert len(rows) == len(winners) == 1000
+        expanded_ids = list(expanded)
+        for number, (row, winner) in enumerate(zip(rows, winners)):
+            round_number, slot = divmod(number, 500)
+            qid = expanded_ids[slot]
+            results, schedule = expected[qid]
+            assert row["query_id"] == winner["query_id"] == qid
+            assert row["round"] == winner["round"] == str(round_number)
+            assert (row["batch_index"], row["slot"], row["active"]) == ("0", str(slot), "500")
+            assert (int(winner["original_id"]), int(winner["score"])) == results[0]
+            assert tuple(int(row[k]) for k in ("theta", "scored_ranges", "scored_postings")) == schedule
+            assert all(row[k] == "0" for k in
+                       ("ordered_id_mismatches", "result_score_mismatches", "schedule_mismatches"))
+        print("PASS: 1,000 CUDA query checks across two full two-half batches")
 
 
 if __name__ == "__main__":

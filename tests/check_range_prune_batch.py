@@ -112,7 +112,7 @@ def main():
 
     reject("MODE must be sequential or streams", p15="batched")
     reject("Unsupported setting", p16=0)
-    reject("Unsupported setting", p16=257)
+    reject("Unsupported setting", p16=501)
     reject("Unsupported setting", p6=1001)
     reject("does not belong to this GSP", p13=root / "ties.gsp")
     base.run(base_command[:-1], expect_failure="Usage: cuda_range_prune_tmb")
